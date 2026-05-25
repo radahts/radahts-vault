@@ -74,7 +74,7 @@ var initCmd = &cobra.Command{
 		}
 
 		fmt.Printf("Vault initialized at %s\n", cfgPath)
-		fmt.Println("Run 'radahts-vault auth google' to link your Google account.")
+		fmt.Println("Run 'vradahts auth google' to link your Google account.")
 		return nil
 	},
 }

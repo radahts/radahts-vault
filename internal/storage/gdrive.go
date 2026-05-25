@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"time"
 
 	"github.com/zalando/go-keyring"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 	drive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"
 )
@@ -21,9 +24,6 @@ const (
 	keyringService = "radahts-vault"
 	keyringUser    = "google-oauth-token"
 	appDataScope   = "https://www.googleapis.com/auth/drive.appdata"
-
-	deviceCodeURL = "https://oauth2.googleapis.com/device/code"
-	tokenURL      = "https://oauth2.googleapis.com/token"
 )
 
 // GDrive implémente Backend pour Google Drive AppData.
@@ -36,7 +36,7 @@ type GDrive struct {
 func NewGDrive(ctx context.Context) (*GDrive, error) {
 	tok, err := loadToken()
 	if err != nil {
-		return nil, fmt.Errorf("not authenticated: run 'radahts-vault auth google' first")
+		return nil, fmt.Errorf("not authenticated: run 'vradahts auth google' first")
 	}
 
 	clientID, clientSecret, err := getCredentials()
@@ -47,10 +47,8 @@ func NewGDrive(ctx context.Context) (*GDrive, error) {
 	config := &oauth2.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		Endpoint: oauth2.Endpoint{
-			TokenURL: tokenURL,
-		},
-		Scopes: []string{appDataScope},
+		Endpoint:     google.Endpoint,
+		Scopes:       []string{appDataScope},
 	}
 
 	client := config.Client(ctx, tok)
@@ -62,132 +60,107 @@ func NewGDrive(ctx context.Context) (*GDrive, error) {
 	return &GDrive{service: service}, nil
 }
 
-type deviceCodeResponse struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURL string `json:"verification_url"`
-	ExpiresIn       int    `json:"expires_in"`
-	Interval        int    `json:"interval"`
-}
-
-type tokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int    `json:"expires_in"`
-	Error        string `json:"error"`
-	ErrorDesc    string `json:"error_description"`
-}
-
-// AuthGoogle lance le OAuth 2.0 Device Authorization Grant.
+// AuthGoogle lance le flow OAuth2 Desktop App, stocke le token dans le keyring.
 func AuthGoogle(ctx context.Context) error {
 	clientID, clientSecret, err := getCredentials()
 	if err != nil {
 		return err
 	}
 
-	// 1. Demander un device code
-	data := url.Values{}
-	data.Set("client_id", clientID)
-	data.Set("scope", appDataScope)
-	if clientSecret != "" {
-		data.Set("client_secret", clientSecret)
+	oauthConfig := &oauth2.Config{
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		Endpoint:     google.Endpoint,
+		Scopes:       []string{appDataScope},
 	}
 
-	resp, err := http.PostForm(deviceCodeURL, data)
+	// Lancer un listener sur localhost:0
+	listener, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
-		return fmt.Errorf("failed to request device code: %w", err)
+		return fmt.Errorf("failed to start local server: %w", err)
 	}
-	defer resp.Body.Close()
+	defer listener.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("device code request failed: %s", string(body))
-	}
+	redirectURL := fmt.Sprintf("http://%s/oauth/callback", listener.Addr().String())
+	oauthConfig.RedirectURL = redirectURL
 
-	var deviceCode deviceCodeResponse
-	if err := json.Unmarshal(body, &deviceCode); err != nil {
-		return fmt.Errorf("failed to parse device code response: %w", err)
-	}
+	verifier := oauth2.GenerateVerifier()
+	authURL := oauthConfig.AuthCodeURL("state", oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier))
 
-	fmt.Printf("\nGo to %s and enter code: %s\n\n", deviceCode.VerificationURL, deviceCode.UserCode)
-	fmt.Println("Waiting for authorization...")
+	fmt.Println("Opening browser for Google authentication...")
+	openBrowser(authURL)
 
-	// 2. Polling pour le token
-	interval := time.Duration(deviceCode.Interval) * time.Second
-	if interval < 5*time.Second {
-		interval = 5 * time.Second
-	}
-	expiresAt := time.Now().Add(time.Duration(deviceCode.ExpiresIn) * time.Second)
+	codeChan := make(chan string, 1)
+	errChan := make(chan error, 1)
 
-	for time.Now().Before(expiresAt) {
-		time.Sleep(interval)
-
-		tokenData := url.Values{}
-		tokenData.Set("client_id", clientID)
-		if clientSecret != "" {
-			tokenData.Set("client_secret", clientSecret)
+	mux := http.NewServeMux()
+	server := &http.Server{Addr: listener.Addr().String(), Handler: mux}
+	mux.HandleFunc("/oauth/callback", func(w http.ResponseWriter, r *http.Request) {
+		code := r.URL.Query().Get("code")
+		if code == "" {
+			errChan <- fmt.Errorf("authorization code not received")
+			w.Write([]byte("Authorization failed. You can close this window."))
+			return
 		}
-		tokenData.Set("device_code", deviceCode.DeviceCode)
-		tokenData.Set("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+		codeChan <- code
+		w.Write([]byte("Authentication successful! You can close this window."))
+		go func() {
+			time.Sleep(1 * time.Second)
+			server.Close()
+		}()
+	})
 
-		resp, err := http.PostForm(tokenURL, tokenData)
-		if err != nil {
-			continue
+	go func() {
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			errChan <- err
 		}
-		tokenBody, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+	}()
 
-		var tokResp tokenResponse
-		if err := json.Unmarshal(tokenBody, &tokResp); err != nil {
-			continue
-		}
-
-		if tokResp.Error == "authorization_pending" {
-			continue
-		}
-		if tokResp.Error == "slow_down" {
-			interval += 5 * time.Second
-			continue
-		}
-		if tokResp.Error == "access_denied" {
-			return fmt.Errorf("authorization denied by user")
-		}
-		if tokResp.Error == "expired_token" {
-			return fmt.Errorf("device code expired")
-		}
-		if tokResp.Error != "" {
-			return fmt.Errorf("oauth error: %s - %s", tokResp.Error, tokResp.ErrorDesc)
-		}
-
-		// Succès
-		tok := &oauth2.Token{
-			AccessToken:  tokResp.AccessToken,
-			RefreshToken: tokResp.RefreshToken,
-			TokenType:    tokResp.TokenType,
-		}
-		if tokResp.ExpiresIn > 0 {
-			tok.Expiry = time.Now().Add(time.Duration(tokResp.ExpiresIn) * time.Second)
-		}
-
-		if err := saveToken(tok); err != nil {
-			return fmt.Errorf("failed to save token: %w", err)
-		}
-
-		fmt.Println("Google account linked successfully.")
-		return nil
+	var code string
+	select {
+	case code = <-codeChan:
+	case err := <-errChan:
+		return err
+	case <-time.After(5 * time.Minute):
+		return fmt.Errorf("authentication timeout")
 	}
 
-	return fmt.Errorf("authentication timeout")
+	tok, err := oauthConfig.Exchange(ctx, code, oauth2.VerifierOption(verifier))
+	if err != nil {
+		return fmt.Errorf("failed to exchange token: %w", err)
+	}
+
+	if err := saveToken(tok); err != nil {
+		return fmt.Errorf("failed to save token: %w", err)
+	}
+
+	fmt.Println("Google account linked successfully.")
+	return nil
 }
+
+// Injected at build time via -ldflags
+var defaultClientID = ""
+var defaultClientSecret = ""
 
 func getCredentials() (string, string, error) {
 	clientID := os.Getenv("RADAHTS_GOOGLE_CLIENT_ID")
-	if clientID == "" {
-		// Client ID par défaut peut être embarqué ici pour une distribution officielle
-		return "", "", fmt.Errorf("RADAHTS_GOOGLE_CLIENT_ID is not set")
-	}
 	clientSecret := os.Getenv("RADAHTS_GOOGLE_CLIENT_SECRET")
+
+	if clientID == "" {
+		clientID = defaultClientID
+	}
+	if clientSecret == "" {
+		clientSecret = defaultClientSecret
+	}
+
+	if clientID == "" {
+		return "", "", fmt.Errorf(
+			"no Google Client ID configured.\n" +
+				"The maintainer must build with GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET,\n" +
+				"or set RADAHTS_GOOGLE_CLIENT_ID / RADAHTS_GOOGLE_CLIENT_SECRET env vars.\n" +
+				"See: https://console.cloud.google.com/apis/credentials")
+	}
+
 	return clientID, clientSecret, nil
 }
 
@@ -209,6 +182,23 @@ func saveToken(tok *oauth2.Token) error {
 		return err
 	}
 	return keyring.Set(keyringService, keyringUser, string(data))
+}
+
+func openBrowser(url string) {
+	var cmd string
+	var args []string
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = "open"
+		args = []string{url}
+	case "windows":
+		cmd = "cmd"
+		args = []string{"/c", "start", url}
+	default:
+		cmd = "xdg-open"
+		args = []string{url}
+	}
+	exec.Command(cmd, args...).Start()
 }
 
 // Upload envoie des données dans Google Drive AppData.
