@@ -1,0 +1,72 @@
+version: 2
+
+project_name: vradahts
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+
+archives:
+  - formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+brews:
+  - repository:
+      owner: raucheacho
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/raucheacho/radahts-vault"
+    description: "CLI tool to manage encrypted mobile development secrets"
+    license: "MIT"
+    install: |
+      bin.install "vradahts"
+    test: |
+      system "#{bin}/vradahts", "--help"
+    download_strategy: CurlDownloadStrategy
+
+scoops:
+  - repository:
+      owner: raucheacho
+      name: scoop-bucket
+      token: "{{ .Env.SCOOP_BUCKET_TOKEN }}"
+    homepage: "https://github.com/raucheacho/radahts-vault"
+    description: "CLI tool to manage encrypted mobile development secrets"
+    license: "MIT"
+
+release:
+  github:
+    owner: raucheacho
+    name: radahts-vault
+  draft: false
+  prerelease: auto
